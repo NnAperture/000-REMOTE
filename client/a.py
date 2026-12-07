@@ -1,487 +1,333 @@
 
 import json
 import base64
-import re
-
 from pathlib import Path
+
 from nacl.signing import SigningKey
 from virtual_network import VirtualNetwork
 
 
-# ==========================================
-# PATHS
-# ==========================================
-
 BASE_DIR = Path(__file__).resolve().parent
-
 CONFIG_FILE = BASE_DIR / "config.json"
-KEYS_DIR = BASE_DIR / "peer_keys"
 
+network = None
+connected_role = None
 
-# ==========================================
-# CONFIG
-# ==========================================
+def handle_request(sender, message):
+    print(f"\nПолучено сообщение от {sender}: {message}")
+    return f"Сообщение получено клиентом {connected_role}"
 
 def save_config(config):
-    temp_file = CONFIG_FILE.with_suffix(".tmp")
+    temp = CONFIG_FILE.with_suffix(".tmp")
+    with open(temp, "w", encoding="utf-8") as file:
+        json.dump(config, file, indent=4, ensure_ascii=False)
+    temp.replace(CONFIG_FILE)
 
-    with open(temp_file, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=4, ensure_ascii=False)
 
-    temp_file.replace(CONFIG_FILE)
+def read_private_key(value):
+    value = str(value).strip()
+
+    if len(value) < 240:
+        path = Path(value)
+        if not path.is_absolute():
+            path = BASE_DIR / path
+        if path.is_file():
+            value = path.read_text(encoding="utf-8").strip()
+
+    raw = base64.b64decode(value, validate=True)
+
+    if len(raw) != 32:
+        raise ValueError("Неверная длина Ed25519 private key")
+
+    return raw
+
+
+def encode_private_key(raw):
+    return base64.b64encode(raw).decode("ascii")
+
+
+def normalize_config(config):
+    config.setdefault("server", config.get("server_url", ""))
+    config.setdefault("clients", {})
+    config.setdefault("active_client", None)
+
+    clients = {}
+
+    for old_key, old_peer in config["clients"].items():
+        if not isinstance(old_peer, dict):
+            raise ValueError(f"Некорректная запись клиента: {old_key}")
+
+        role = old_peer.get("role", old_peer.get("name", old_key))
+        device_type = old_peer.get("type", "unknown")
+
+        raw_private = read_private_key(old_peer["private_key"])
+        signing_key = SigningKey(raw_private)
+
+        clients[role] = {
+            "type": device_type,
+            "private_key": encode_private_key(raw_private),
+            "public_key": base64.b64encode(
+                bytes(signing_key.verify_key)
+            ).decode("ascii")
+        }
+
+    config["clients"] = clients
+
+    if config["active_client"] not in clients:
+        config["active_client"] = next(iter(clients), None)
+
+    config["DEVICE_REGISTRY"] = {
+        role: {
+            "type": peer["type"],
+            "public_key": peer["public_key"]
+        }
+        for role, peer in clients.items()
+    }
+
+    save_config(config)
+    return config
 
 
 def load_config():
-
-    if not CONFIG_FILE.exists():
-        config = {
-            "server": "",
-            "active_client": None,
-            "clients": {},
-            "DEVICE_REGISTRY": {}
-        }
-
-        save_config(config)
-
-        return config
-
-    with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-        config = json.load(f)
-
-    config.setdefault("server", config.get("server_url", ""))
-    config.setdefault("active_client", None)
-    config.setdefault("clients", {})
-    config.setdefault("DEVICE_REGISTRY", {})
+    if CONFIG_FILE.exists():
+        with open(CONFIG_FILE, "r", encoding="utf-8") as file:
+            config = json.load(file)
+    else:
+        config = {}
 
     return normalize_config(config)
 
 
-# ==========================================
-# KEY MANAGEMENT
-# ==========================================
-
-def save_private_key(device_id, private_key):
-
-    KEYS_DIR.mkdir(exist_ok=True)
-
-    key_path = KEYS_DIR / f"{device_id}.key"
-
-    key_path.write_text(
-        private_key,
-        encoding="utf-8"
-    )
-
-    return str(key_path)
-
-
-def normalize_private_key(device_id, value):
-
-    if not value:
-        raise ValueError(
-            f"У клиента {device_id} отсутствует private_key"
-        )
-
-    value = str(value)
-
-    # Если это существующий файл — оставляем его
-    path = Path(value)
-
-    if not path.is_absolute():
-        path = BASE_DIR / path
-
-    if path.is_file():
-        return str(path)
-
-    # Иначе пробуем распознать Base64
-    try:
-        raw = base64.b64decode(value, validate=True)
-
-        if len(raw) != 32:
-            raise ValueError()
-
-        encoded = base64.b64encode(raw).decode("ascii")
-
-        return save_private_key(device_id, encoded)
-
-    except Exception:
-        raise ValueError(
-            f"Не удалось прочитать приватный ключ клиента {device_id}. "
-            "Проверь private_key в config.json"
-        )
-
-
-# ==========================================
-# CONFIG NORMALIZATION
-# ==========================================
-
-def normalize_config(config):
-
-    config.setdefault("clients", {})
-
-    normalized_clients = {}
-
-    for old_id, old_peer in config["clients"].items():
-
-        peer = dict(old_peer)
-
-        device_id = str(
-            peer.get("device_id") or old_id
-        )
-
-        if not re.fullmatch(r"[a-zA-Z0-9_-]+", device_id):
-            raise ValueError(
-                f"Недопустимый device_id: {device_id}"
-            )
-
-        name = peer.get("name", peer.get("role", device_id))
-        role = peer.get("role", name)
-        device_type = peer.get("type", "unknown")
-
-        private_key = normalize_private_key(
-            device_id,
-            peer.get("private_key")
-        )
-
-        public_key = peer.get("public_key")
-
-        if not public_key:
-            raise ValueError(
-                f"У клиента {device_id} отсутствует public_key"
-            )
-
-        if role in [
-            item["role"]
-            for item in normalized_clients.values()
-        ]:
-            raise ValueError(
-                f"Роль {role} назначена нескольким устройствам"
-            )
-
-        normalized_clients[device_id] = {
-            "name": name,
-            "role": role,
-            "device_id": device_id,
-            "type": device_type,
-            "private_key": private_key,
-            "public_key": public_key
-        }
-
-    config["clients"] = normalized_clients
-
-    # Проверяем активного клиента
-    active = config.get("active_client")
-
-    if active not in normalized_clients:
-        config["active_client"] = (
-            next(iter(normalized_clients), None)
-        )
-
-    # Полностью пересобираем серверный реестр
-    registry = {}
-
-    for device_id, peer in normalized_clients.items():
-
-        registry[peer["role"]] = {
-            "device_id": device_id,
-            "type": peer["type"],
-            "public_key": peer["public_key"]
-        }
-
-    config["DEVICE_REGISTRY"] = registry
-
-    save_config(config)
-
-    return config
-
-
-# ==========================================
-# CREATE PEER
-# ==========================================
-
-def create_peer(name, device_id, device_type="unknown"):
-
+def create_peer(role, device_type="unknown"):
     config = load_config()
 
-    if device_id in config["clients"]:
-        print("Такой ID уже существует")
+    if not role or not role.replace("_", "").replace("-", "").isalnum():
+        print("Недопустимое имя роли")
         return
 
-    if any(
-        peer["role"] == name
-        for peer in config["clients"].values()
-    ):
+    if role in config["clients"]:
         print("Такая роль уже существует")
         return
 
-    if not re.fullmatch(r"[a-zA-Z0-9_-]+", device_id):
-        print("ID может содержать только буквы, цифры, _ и -")
-        return
-
-    # Генерируем Ed25519
     key = SigningKey.generate()
 
-    private_key = base64.b64encode(
-        bytes(key)
-    ).decode("ascii")
-
-    public_key = base64.b64encode(
-        bytes(key.verify_key)
-    ).decode("ascii")
-
-    private_key_path = save_private_key(
-        device_id,
-        private_key
-    )
-
-    # Добавляем клиента
-    config["clients"][device_id] = {
-        "name": name,
-        "role": name,
-        "device_id": device_id,
+    config["clients"][role] = {
         "type": device_type,
-        "private_key": private_key_path,
-        "public_key": public_key
+        "private_key": encode_private_key(bytes(key)),
+        "public_key": base64.b64encode(
+            bytes(key.verify_key)
+        ).decode("ascii")
     }
 
     if config["active_client"] is None:
-        config["active_client"] = device_id
+        config["active_client"] = role
 
-    normalize_config(config)
+    config["DEVICE_REGISTRY"] = {
+        name: {
+            "type": peer["type"],
+            "public_key": peer["public_key"]
+        }
+        for name, peer in config["clients"].items()
+    }
 
-    print(f"Клиент {name} создан!")
-    print(f"ID: {device_id}")
+    save_config(config)
+    print(f"Клиент создан: {role}")
     print(f"Тип: {device_type}")
 
 
-# ==========================================
-# SWITCH PEER
-# ==========================================
+def show_peers():
+    config = load_config()
 
-def switch_peer(device_id):
+    if not config["clients"]:
+        print("Клиентов пока нет")
+        return
+
+    for role, peer in config["clients"].items():
+        marker = " [SELECTED]" if role == config["active_client"] else ""
+        print(f"{role} | {peer['type']}{marker}")
+
+
+def switch_peer(role):
+    global network, connected_role
 
     config = load_config()
 
-    if device_id not in config["clients"]:
+    if role not in config["clients"]:
         print("Клиент не найден")
-        return False
+        return
 
-    config["active_client"] = device_id
+    if network:
+        network.disconnect()
+        network = None
+        connected_role = None
 
+    config["active_client"] = role
     save_config(config)
 
-    print(
-        "Активный клиент:",
-        config["clients"][device_id]["name"]
-    )
+    print("Активный клиент:", role)
 
-    return True
-
-
-# ==========================================
-# SHOW PEERS
-# ==========================================
-
-def show_peers():
-
-    config = load_config()
-
-    for device_id, peer in config["clients"].items():
-
-        active = (
-            " [ACTIVE]"
-            if device_id == config["active_client"]
-            else ""
-        )
-
-        print(
-            f"{peer['name']} | "
-            f"{device_id} | "
-            f"{peer['type']}"
-            f"{active}"
-        )
-
-
-# ==========================================
-# SERVER CONFIG
-# ==========================================
 
 def show_server_config():
-
     config = load_config()
+    print(json.dumps(
+        config["DEVICE_REGISTRY"],
+        indent=4,
+        ensure_ascii=False
+    ))
 
-    print(
-        json.dumps(
-            config["DEVICE_REGISTRY"],
-            indent=4,
-            ensure_ascii=False
-        )
-    )
-
-
-# ==========================================
-# CONNECT
-# ==========================================
 
 def connect_peer():
+    global network, connected_role
 
     config = load_config()
+    role = config["active_client"]
 
-    device_id = config["active_client"]
-
-    if not device_id:
+    if not role:
         print("Сначала создай клиента")
-        return None
-
-    peer = config["clients"][device_id]
+        return
 
     if not config["server"]:
         print("Не указан адрес сервера в config.json")
-        return None
+        return
 
-    network = VirtualNetwork(
+    if network:
+        print(f"Уже подключено: {connected_role}")
+        return
+
+    peer = config["clients"][role]
+
+    candidate = VirtualNetwork(
         server=config["server"],
-        role=peer["role"],
-        device_id=peer["device_id"],
+        role=role,
         private_key=peer["private_key"]
     )
-
-    network.connect()
-
-    print("Подключено:", peer["name"])
-
-    return network
-
-
-# ==========================================
-# MAIN
-# ==========================================
-
-network = None
-
-# Исправляем конфиг при запуске
-config = load_config()
-
-print("Конфигурация проверена.")
-print()
-print("Команды:")
-print("  create_peer NAME ID TYPE")
-print("  peers")
-print("  switch ID")
-print("  connect")
-print("  disconnect")
-print("  devices")
-print("  request ROLE MESSAGE")
-print("  server_config")
-print("  exit")
-
-
-while True:
+    candidate.on_request(handle_request)
 
     try:
+        candidate.connect()
+    except Exception:
+        candidate.disconnect()
+        raise
 
-        command = input("\n> ").strip()
+    network = candidate
+    connected_role = role
 
-        if not command:
-            continue
+    print(f"Подключено к серверу под ролью: {connected_role}")
 
-        parts = command.split(maxsplit=2)
 
-        action = parts[0].lower()
+def disconnect_peer():
+    global network, connected_role
 
-        # CREATE
-        if action == "create_peer":
+    if not network:
+        print("Нет подключения")
+        return
 
-            if len(parts) < 3:
-                print("Использование: create_peer NAME ID TYPE")
+    network.disconnect()
+    network = None
+    connected_role = None
+
+    print("Отключено")
+
+
+def show_devices():
+    if not network:
+        print("Сначала подключись")
+        return
+
+    devices = network.get_devices()
+
+    print("Подключённые устройства:")
+
+    if not devices:
+        print("Нет других подключённых устройств")
+        return
+
+    for role, info in devices.items():
+        print(f"{role} | {info}")
+
+
+def send_request(role, message):
+    if not network:
+        print("Сначала подключись")
+        return
+
+    if role == connected_role:
+        print("Нельзя отправить запрос самому себе")
+        return
+
+    print(network.request(role, message))
+
+
+def main():
+    global network
+
+    load_config()
+
+    print("Конфигурация загружена.")
+    print()
+    print("Команды:")
+    print("  create_peer ROLE [TYPE]")
+    print("  peers")
+    print("  switch ROLE")
+    print("  connect")
+    print("  disconnect")
+    print("  devices")
+    print("  request ROLE MESSAGE")
+    print("  server_config")
+    print("  exit")
+
+    while True:
+        try:
+            command = input("\n> ").strip()
+
+            if not command:
                 continue
 
-            arguments = command.split()
+            parts = command.split(maxsplit=2)
+            action = parts[0].lower()
 
-            name = arguments[1]
-            device_id = arguments[2]
-
-            device_type = (
-                arguments[3]
-                if len(arguments) > 3
-                else "unknown"
-            )
-
-            create_peer(name, device_id, device_type)
-
-        # PEERS
-        elif action == "peers":
-
-            show_peers()
-
-        # SWITCH
-        elif action == "switch" and len(parts) == 2:
-
-            if network is not None:
-                network.disconnect()
-                network = None
-
-            switch_peer(parts[1])
-
-        # CONNECT
-        elif action == "connect":
-
-            if network is not None:
-                print("Уже подключено")
-            else:
-                network = connect_peer()
-
-        # DISCONNECT
-        elif action == "disconnect":
-
-            if network is not None:
-                network.disconnect()
-                network = None
-
-                print("Отключено")
-            else:
-                print("Нет активного подключения")
-
-        # DEVICES
-        elif action == "devices":
-
-            if network:
-                print(network.get_devices())
-            else:
-                print("Сначала подключись")
-
-        # REQUEST
-        elif action == "request" and len(parts) == 3:
-
-            if network:
-                role = parts[1]
-                message = parts[2]
-
-                print(
-                    network.request(role, message)
+            if action == "create_peer" and len(parts) in (2, 3):
+                create_peer(
+                    parts[1],
+                    parts[2] if len(parts) == 3 else "unknown"
                 )
+
+            elif action == "peers" and len(parts) == 1:
+                show_peers()
+
+            elif action == "switch" and len(parts) == 2:
+                switch_peer(parts[1])
+
+            elif action == "connect" and len(parts) == 1:
+                connect_peer()
+
+            elif action == "disconnect" and len(parts) == 1:
+                disconnect_peer()
+
+            elif action == "devices" and len(parts) == 1:
+                show_devices()
+
+            elif action == "request" and len(parts) == 3:
+                send_request(parts[1], parts[2])
+
+            elif action == "server_config" and len(parts) == 1:
+                show_server_config()
+
+            elif action == "exit":
+                break
+
             else:
-                print("Сначала подключись")
+                print("Неизвестная команда")
 
-        # SERVER CONFIG
-        elif action == "server_config":
-
-            show_server_config()
-
-        # EXIT
-        elif action == "exit":
-
-            if network:
-                network.disconnect()
-
+        except KeyboardInterrupt:
             break
 
-        else:
-            print("Неизвестная команда")
+        except Exception as error:
+            print("Ошибка:", error)
 
-    except KeyboardInterrupt:
-        if network:
-            network.disconnect()
-        break
+    disconnect_peer()
+    print("Программа завершена.")
 
-    except Exception as error:
-        print("Ошибка:", error)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,35 @@
+{
+    "server": "https://zero00-remote.onrender.com",
+    "clients": {
+        "Somel": {
+            "type": "cmp",
+            "private_key": "ApEt+dcCL/YQ57pFp8G8xi1mdvmcI1xjyzCeFsG2W1Y=",
+            "public_key": "J//gK9LkznMq2qHFhh+0yYGfbAu7Ke6VQbbrbjqmmlg="
+        },
+        "Vm": {
+            "type": "cmp",
+            "private_key": "R603JyeWxcud/IDGo8YC6BLFxSM4Iiqi1HX8aiqjnX0=",
+            "public_key": "pyTvQ8cyS1PL6jlXmI0/AneKP/fNfjNLsIRqxktEsvI="
+        },
+        "Phone": {
+            "type": "unknown",
+            "private_key": "11KCyMMbLQw/I/L3N/9CzV4mq9IObl7FLXGdXSKj0W8=",
+            "public_key": "dvwxqggnb+xTeqMRCbvdOX4+0GVJr+f9fB5vAUDRNRU="
+        }
+    },
+    "DEVICE_REGISTRY": {
+        "Somel": {
+            "type": "cmp",
+            "public_key": "J//gK9LkznMq2qHFhh+0yYGfbAu7Ke6VQbbrbjqmmlg="
+        },
+        "Vm": {
+            "type": "cmp",
+            "public_key": "pyTvQ8cyS1PL6jlXmI0/AneKP/fNfjNLsIRqxktEsvI="
+        },
+        "Phone": {
+            "type": "unknown",
+            "public_key": "dvwxqggnb+xTeqMRCbvdOX4+0GVJr+f9fB5vAUDRNRU="
+        }
+    },
+    "active_client": "Somel"
+}
